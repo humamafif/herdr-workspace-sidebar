@@ -1,6 +1,6 @@
 // VS Code-inspired sidebar for Herdr: Explorer (full file CRUD), Search, and Multi-Repo Git Changes.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, Input, InputState } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, openOverlay, closeOverlay, props, shared, setShared } from "herdr";
 import { fileAppearance, folderAppearance, gitStatus, statusColor } from "./appearance.js";
 import { listDirectory, searchFiles, createFile, createFolder, renamePath, copyPath, movePath, deletePath, saveFileContent, copyTextToClipboard } from "./fs.js";
@@ -27,6 +27,12 @@ function parentOf(relPath) {
 function baseOf(relPath) {
   if (!relPath) return "";
   return relPath.includes("/") ? relPath.slice(relPath.lastIndexOf("/") + 1) : relPath;
+}
+
+function isMarkdown(path) {
+  if (!path || !path.includes(".")) return false;
+  const ext = path.split(".").pop().toLowerCase();
+  return ext === "md" || ext === "mdx" || ext === "markdown";
 }
 
 function chip(id, label, active, t, onClick) {
@@ -112,6 +118,7 @@ export default class VscodeSidebar extends View {
     this.fileText = "";
     this.fileError = null;
     this.editing = false;
+    this.mdPreview = true;
     this.dirty = false;
     this.truncated = false;
 
@@ -560,6 +567,7 @@ export default class VscodeSidebar extends View {
     this.fileText = "";
     this.fileError = null;
     this.editing = false;
+    this.mdPreview = isMarkdown(path);
     this.dirty = false;
     this.truncated = false;
     if (!path || !cx) return;
@@ -587,7 +595,14 @@ export default class VscodeSidebar extends View {
     if (!this.file || this.truncated || !this.code) return;
     this.editing = !this.editing;
     const current = this.code.value();
+    this.fileText = current;
     this.buildEditor(current, this.file, !this.editing, cx);
+    cx.notify();
+  }
+
+  toggleMdPreview(cx) {
+    if (!this.file || !isMarkdown(this.file) || this.editing) return;
+    this.mdPreview = !this.mdPreview;
     cx.notify();
   }
 
@@ -803,12 +818,17 @@ export default class VscodeSidebar extends View {
           .child(div().id("files-back").px(4).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground))
             .on_click((_e, cx) => { this.showFile(null); cx.notify(); }).child("←"))
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(this.file))
+          .when(!this.editing && Boolean(this.code) && isMarkdown(this.file), el =>
+            el.child(actionBtn("file-md-preview", this.mdPreview ? "Raw" : "Preview", t, cx => this.toggleMdPreview(cx))))
           .when(!this.truncated && Boolean(this.code), el =>
             el.child(actionBtn("file-edit-toggle", this.editing ? "Read-only" : "Edit", t, cx => this.toggleEdit(cx))))
           .when(this.editing && this.dirty, el =>
             el.child(actionBtn("file-save", "Save", t, cx => this.saveCurrentFile(cx)))))
         .child(this.code
-          ? Editor.new(this.code).flex_1().min_h(0)
+          ? (!this.editing && this.mdPreview && isMarkdown(this.file)
+            ? v_flex().id("md-preview-scroll").flex_1().min_h(0).overflow_y_scrollbar().p(12).text_size(13).text_color(t.foreground)
+              .child(TextView.markdown(`md-preview-${this.file}`, this.fileText).selectable(true))
+            : Editor.new(this.code).flex_1().min_h(0))
           : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…"));
     }
 
