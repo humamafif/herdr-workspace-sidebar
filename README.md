@@ -7,7 +7,8 @@ A workspace sidebar mod suite for **Herdr** (`herdr-app`) + **Omarchy**, featuri
 - `mods/vscode-sidebar`:
   - **Explorer**: Tree browser with icon toolbar (`New File`, `New Folder`, `Paste`, `Collapse`, `Refresh`), right-click floating context menu (`New File`, `New Folder`, `Open Preview`, `Copy`, `Cut`, `Paste`, `Rename`, `Copy Path`, `Delete`), syntax-highlighted preview, and inline `Edit` / `Save` mode.
   - **Search**: Fast workspace-wide file search (`rg --files` / `find`) with click-to-preview.
-  - **Git (Multi-Repo)**: Automatically discovers all `.git` repositories under the active workspace root, provides a repo switcher dropdown with branch and change counts, and supports inline diff preview plus `Stage` / `Unstage` / `Discard`.
+  - **Git (Multi-Repo)**: Automatically discovers all `.git` repositories under the active workspace root, with a repo switcher showing branch and change counts. Laid out like VS Code's Source Control: commit box, collapsible `Merge Changes` / `Staged Changes` / `Changes` groups, and per-file or per-group `Stage` / `Unstage` / `Discard` on hover.
+  - **Diff tab**: Clicking a change opens it in the main area, reusing one tab per space. Side-by-side (inline when narrower than 900px, or by choice), syntax colors, word-level changes, foldable unchanged lines, and a change ruler. `F7` / `Shift+F7` go to the next / previous change, `Left` / `Right` or a horizontal scroll pans long lines.
 - `mods/vscode-tabs`:
   - Companion tab-strip mod (cloned from `omarchy-tabs`) that replaces the `Files` / `Changes` / `Graph` panel buttons with a single **Sidebar** toggle button.
 - `layouts/omarchy-vscode.json`:
