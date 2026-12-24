@@ -9,13 +9,24 @@ const MIN_FOLD = 4;
 // Text draws a tab as nothing: pad each to the next 4-column stop.
 const untab = text => text.replace(/[^\t]*\t/g, s => s.slice(0, -1).padEnd((s.length - 1) - ((s.length - 1) % 4) + 4));
 
+// Cut first: minified files have lines of many thousand characters.
 function cleanLine(raw) {
-  const text = untab(raw.endsWith("\r") ? raw.slice(0, -1) : raw);
-  return text.length > MAX_COLUMNS ? text.slice(0, MAX_COLUMNS) + "…" : text;
+  const long = raw.length > MAX_COLUMNS, line = long ? raw.slice(0, MAX_COLUMNS) : raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+  return (line.includes("\t") ? untab(line) : line) + (long ? "…" : "");
 }
 
+/**
+ * Herdr stops a script that runs too long without a break. Returns a function to call often in long
+ * loops: when it returns a promise, await it. `sleep` gives the turn back.
+ */
+export function pacer(sleep, slice = 25) {
+  let since = Date.now();
+  return () => Date.now() - since < slice ? null : sleep().then(() => { since = Date.now(); });
+}
+const nonstop = () => null;
+
 /** Turns `git diff` output into blocks: {kind: "same", lines} | {kind: "gap"} | {kind: "change", del, add}. */
-export function parseDiff(output) {
+export async function parseDiff(output, pace = nonstop) {
   const blocks = [];
   let oldNo = 0, newNo = 0, add = 0, del = 0, count = 0, last = null, inHunk = false, truncated = false;
   const block = kind => {
@@ -26,7 +37,9 @@ export function parseDiff(output) {
   const lines = output.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   for (const line of lines) {
-    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    const rest = pace();
+    if (rest) await rest;
+    const hunk = line[0] === "@" ? /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line) : null;
     if (hunk) {
       if (inHunk) blocks.push({ kind: "gap" });
       oldNo = +hunk[1];
@@ -146,10 +159,12 @@ const KEY = /[\w$@.-]+(?=\s*[:=])/y;
 const TAG = /<\/?[A-Za-z][\w.:-]*|\/?>/y;
 
 /** Colors one side of the file. Block comments and multi-line strings carry over to the next line. */
-function highlight(lines, lang) {
+async function highlight(lines, lang, pace) {
   let open = null; // { end, color }
   const at = (re, text, i) => { re.lastIndex = i; return re.exec(text)?.[0] ?? null; };
   for (const line of lines) {
+    const rest = pace();
+    if (rest) await rest;
     const text = line.text, out = [];
     let i = 0;
     const put = (length, color) => { if (color && length) out.push([i, i + length, color]); i += length; };
@@ -199,17 +214,19 @@ function highlight(lines, lang) {
 }
 
 /** Adds syntax colors and word-level changes to parsed blocks, in place. */
-export function decorate(diff, path) {
+export async function decorate(diff, path, pace = nonstop) {
   const lang = languageOf(path);
   const before = [], after = [];
   for (const block of diff.blocks) {
-    if (block.kind === "same") { after.push(...block.lines); }
+    if (block.kind === "same") for (const line of block.lines) after.push(line);
     else if (block.kind === "change") {
       for (let i = 0; i < Math.min(block.del.length, block.add.length); i++) {
+        const rest = pace();
+        if (rest) await rest;
         const ranges = wordDiff(block.del[i].text, block.add[i].text);
         if (ranges) { block.del[i].changed = ranges.del; block.add[i].changed = ranges.add; }
       }
-      after.push(...block.add);
+      for (const line of block.add) after.push(line);
     }
   }
   if (!lang || after.length > MAX_HIGHLIGHT) return diff;
@@ -218,8 +235,8 @@ export function decorate(diff, path) {
     if (block.kind === "same") for (const line of block.lines) before.push(line);
     else if (block.kind === "change") for (const line of block.del) before.push(line);
   }
-  highlight(before, lang);
-  highlight(after, lang);
+  await highlight(before, lang, pace);
+  await highlight(after, lang, pace);
   return diff;
 }
 
@@ -298,4 +315,25 @@ export function layoutFile(blocks) {
   // Lines removed from the very end have no row below them to point at.
   for (const change of changes) change.first = Math.max(0, Math.min(change.first, rows.length - 1));
   return { rows, changes };
+}
+
+/**
+ * One side of a diff as its original text, with the [start, end) ranges of the lines that changed.
+ * side: "-" for the old text, "+" for the new.
+ */
+export function sideText(output, side) {
+  const lines = output.split("\n"), ranges = [], out = [];
+  let at = 0;
+  for (const line of lines.slice(lines.findIndex(l => l.startsWith("@@")) + 1)) {
+    if (line[0] !== " " && line[0] !== side) continue;
+    const text = line.slice(1);
+    if (line[0] === side && text.trim()) {
+      const prev = ranges[ranges.length - 1];
+      if (prev && prev[1] === at - 1) prev[1] = at + text.length;
+      else ranges.push([at, at + text.length]);
+    }
+    out.push(text);
+    at += text.length + 1;
+  }
+  return { text: out.join("\n"), ranges };
 }
