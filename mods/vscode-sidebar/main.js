@@ -1,20 +1,28 @@
 // VS Code-inspired sidebar for Herdr: Explorer (full file CRUD), Search, and Multi-Repo Git Changes.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, Input, InputState, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, openOverlay, closeOverlay, props, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, openOverlay, closeOverlay, props, shared, setShared, run } from "herdr";
 import { fileAppearance, folderAppearance, gitStatus, statusColor } from "./appearance.js";
 import { listDirectory, searchFiles, createFile, createFolder, renamePath, copyPath, movePath, deletePath, saveFileContent, copyTextToClipboard } from "./fs.js";
-import { discoverRepos, loadRepoStatus, loadFileDiff, gitStage, gitUnstage, gitDiscard } from "./git.js";
+import { discoverRepos, loadRepoStatus, gitStage, gitUnstage, gitDiscard, gitCommit } from "./git.js";
+import { DiffView, gitChanged, diffTab, diffTabName, gitRevision, setDiffTarget } from "./diff-view.js";
+import { renderScm } from "./scm.js";
 
 const PER_FOLDER = 500;
 const TOTAL = 5000;
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 
+// Where each space was before a mod pane (our diff tab, say) took the focus: those have no folder of their own.
+const lastLocation = new Map();
+
 function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  if (pane?.mod && lastLocation.has(space?.id)) return lastLocation.get(space.id);
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  const here = { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  if (space && !pane?.mod) lastLocation.set(space.id, here);
+  return here;
 }
 
 const contextKey = () => JSON.stringify(location());
@@ -96,6 +104,10 @@ export default class VscodeSidebar extends View {
       this.isPopup = true;
       return;
     }
+    if (p?.role === "diff") {
+      this.diff = new DiffView(p.space, cx);
+      return;
+    }
     this.handle = cx.focus_handle();
     this.tab = "explorer"; // "explorer" | "search" | "git"
     this.entries = new Map();
@@ -130,13 +142,21 @@ export default class VscodeSidebar extends View {
     this.selectedRepo = null;
     this.repoDropdown = false;
     this.repoStatus = null;
-    this.diffFile = null;
-    this.diffLines = [];
-    this.confirmDiscard = null;
+    this.confirmDiscard = null; // { repo, files }
+    this.confirmCommitAll = false;
     this.gitLoading = false;
+    this.gitAgain = false;
+    this.committing = false;
+    this.commitMessage = "";
+    this.scmClosed = new Set(); // collapsed groups
+    this.scmHover = null;
 
     this.promptInput = InputState.new({ placeholder: "Enter name..." });
     this.promptInput.on("submit", (_e, cx) => this.submitPrompt(cx));
+
+    this.commitInput = InputState.new({ placeholder: "Message (Enter to commit)" });
+    this.commitInput.on("change", (_e, cx) => { this.commitMessage = this.commitInput.value(); cx.notify(); });
+    this.commitInput.on("submit", (_e, cx) => this.commit(cx));
 
     this.searchInput = InputState.new({ placeholder: "Search files by name..." });
     this.searchInput.on("change", (_e, cx) => {
@@ -149,6 +169,7 @@ export default class VscodeSidebar extends View {
     });
 
     if (checking()) return;
+    this.gitRevision = gitRevision();
     this.refresh(cx);
     cx.timer.every(10000, cx => {
       if (window()?.visible !== false) this.refresh(cx);
@@ -156,7 +177,9 @@ export default class VscodeSidebar extends View {
   }
 
   close(_cx) {
+    this.diff?.close();
     this.code?.release();
+    this.commitInput?.release();
     this.promptInput?.release();
     this.searchInput?.release();
     this.watched = null;
@@ -214,8 +237,8 @@ export default class VscodeSidebar extends View {
       this.repos = [];
       this.selectedRepo = null;
       this.repoStatus = null;
-      this.diffFile = null;
-      this.diffLines = [];
+      this.confirmDiscard = null;
+      this.confirmCommitAll = false;
       this.searchResults = [];
     }
     if (!cwd) return;
@@ -653,7 +676,8 @@ export default class VscodeSidebar extends View {
   }
 
   refreshGit(cx) {
-    if (!this.root || checking() || this.gitLoading) return;
+    if (!this.root || checking()) return;
+    if (this.gitLoading) { this.gitAgain = true; return; }
     const context = this.context, root = this.root, on = this.on;
     this.gitLoading = true;
     cx.spawn(async cx => {
@@ -664,27 +688,16 @@ export default class VscodeSidebar extends View {
         if (!this.selectedRepo || !repos.some(r => r.path === this.selectedRepo)) {
           const withChanges = repos.find(r => r.count > 0);
           this.selectedRepo = (withChanges || repos[0])?.path ?? null;
-        }
-        if (this.selectedRepo) {
-          this.repoStatus = await loadRepoStatus(this.selectedRepo, on);
-          if (this.diffFile) {
-            const still = this.repoStatus.files.find(f => f.path === this.diffFile.path);
-            if (still) {
-              this.diffLines = await loadFileDiff(this.selectedRepo, still.path, still.xy, on);
-            } else {
-              this.diffFile = null;
-              this.diffLines = [];
-            }
-          }
-        } else {
           this.repoStatus = null;
-          this.diffFile = null;
-          this.diffLines = [];
         }
+        const repo = this.selectedRepo;
+        const status = repo ? await loadRepoStatus(repo, on) : null;
+        if (contextKey() === context && this.selectedRepo === repo) this.repoStatus = status;
       } catch (e) {
         if (contextKey() === context) this.error = String(e);
       } finally {
         this.gitLoading = false;
+        if (this.gitAgain) { this.gitAgain = false; this.refreshGit(cx); }
         cx.notify();
       }
     });
@@ -693,35 +706,98 @@ export default class VscodeSidebar extends View {
   selectRepo(repoPath, cx) {
     this.selectedRepo = repoPath;
     this.repoDropdown = false;
-    this.diffFile = null;
-    this.diffLines = [];
+    this.repoStatus = null;
     this.confirmDiscard = null;
-    const on = this.on, context = this.context;
-    cx.spawn(async cx => {
-      try {
-        this.repoStatus = await loadRepoStatus(repoPath, on);
-      } catch (e) {
-        if (contextKey() === context) this.error = String(e);
-      } finally {
-        cx.notify();
-      }
-    });
+    this.confirmCommitAll = false;
+    this.refreshGit(cx);
     cx.notify();
   }
 
+  /** Shows a change in the space's diff tab, reusing the one already open. */
   openDiff(file, cx) {
-    if (!this.selectedRepo) return;
-    this.diffFile = file;
-    this.diffLines = ["Loading diff…"];
-    const repo = this.selectedRepo, on = this.on;
+    const space = spaces().find(s => s.active);
+    if (!this.selectedRepo || !space) return;
+    const target = { repo: this.selectedRepo, on: this.on, ...file };
+    const name = diffTabName(target);
+    setDiffTarget(space.id, target);
+    const open = diffTab(space.id);
+    if (open) {
+      run("tab.rename", { id: open.id, name });
+      run("tab.select", { id: open.id });
+    } else {
+      run("tab.new", { name, mod: "vscode-sidebar", props: { role: "diff", space: space.id } });
+    }
     cx.notify();
+  }
+
+  openChangedFile(file, cx) {
+    const full = `${this.selectedRepo}/${file.path}`;
+    if (!full.startsWith(this.root + "/")) {
+      this.error = "This file is outside the folder shown in Explorer";
+    } else {
+      this.tab = "explorer";
+      this.showFile(full.slice(this.root.length + 1), cx);
+    }
+    cx.notify();
+  }
+
+  /** Runs a Git change, then refreshes this view and the diff tab whether it worked or not. */
+  changeGit(cx, work) {
     cx.spawn(async cx => {
-      const lines = await loadFileDiff(repo, file.path, file.xy, on);
-      if (this.selectedRepo === repo && this.diffFile?.path === file.path) {
-        this.diffLines = lines;
-        cx.notify();
+      try {
+        await work();
+        this.error = null;
+      } catch (e) {
+        this.error = String(e);
+      }
+      gitChanged();
+      cx.notify();
+    });
+  }
+
+  stage(files, cx) {
+    const repo = this.selectedRepo, on = this.on;
+    this.changeGit(cx, () => gitStage(repo, files.map(f => f.path), on));
+  }
+
+  unstage(files, cx) {
+    const repo = this.selectedRepo, on = this.on;
+    this.changeGit(cx, () => gitUnstage(repo, files.map(f => f.path), on));
+  }
+
+  askDiscard(files, cx) {
+    this.confirmDiscard = { repo: this.selectedRepo, on: this.on, files };
+    cx.notify();
+  }
+
+  discard(cx) {
+    const { repo, on, files } = this.confirmDiscard;
+    this.confirmDiscard = null;
+    this.changeGit(cx, () => gitDiscard(repo, files, on));
+    cx.notify();
+  }
+
+  commit(cx, all = false) {
+    const message = this.commitMessage.trim(), groups = this.repoStatus?.groups;
+    if (!message || !groups || this.committing || groups.merge.length) return;
+    if (!groups.staged.length && !all) {
+      this.confirmCommitAll = groups.changes.length > 0;
+      cx.notify();
+      return;
+    }
+    const repo = this.selectedRepo, on = this.on;
+    this.confirmCommitAll = false;
+    this.committing = true;
+    this.changeGit(cx, async () => {
+      try {
+        await gitCommit(repo, message, all, on);
+        this.commitMessage = "";
+        this.commitInput.set_value("");
+      } finally {
+        this.committing = false;
       }
     });
+    cx.notify();
   }
 
   rows(prefix, depth, out, t) {
@@ -905,7 +981,6 @@ export default class VscodeSidebar extends View {
 
   renderGit(t) {
     const activeRepo = this.repos.find(r => r.path === this.selectedRepo) || null;
-    const files = this.repoStatus?.files ?? [];
 
     return v_flex().flex_1().min_h(0)
       .child(h_flex().h(34).flex_none().px(8).gap(6).items_center().border_b(1).border_color(t.border)
@@ -930,54 +1005,9 @@ export default class VscodeSidebar extends View {
               .child(div().text_size(11).text_color(t.dim).child(repo.branch))
               .when(repo.count > 0, row => row.child(div().px(5).py(1).rounded(8).bg(t.accent + "26").text_size(10).text_color(t.accent).child(String(repo.count))))
           ))))
-      .when(Boolean(this.confirmDiscard), el =>
-        el.child(h_flex().flex_none().mx(6).mt(4).p(6).gap(6).items_center().rounded(6).bg(t.ansi1 + "18").border(1).border_color(t.ansi1)
-          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).child(`Discard changes in ${baseOf(this.confirmDiscard.path)}?`))
-          .child(actionBtn("discard-ok", "Discard", t, cx => {
-            const target = this.confirmDiscard;
-            this.confirmDiscard = null;
-            const repo = this.selectedRepo, on = this.on;
-            cx.spawn(async cx => {
-              try { await gitDiscard(repo, target.path, target.xy, on); this.refreshGit(cx); }
-              catch (e) { this.error = String(e); cx.notify(); }
-            });
-          }, true))
-          .child(actionBtn("discard-no", "Cancel", t, cx => { this.confirmDiscard = null; cx.notify(); }))))
       .when(!activeRepo && !this.gitLoading, el =>
         el.child(div().p(12).text_size(12).text_color(t.dim).child("No Git repositories found in this directory.")))
-      .when(Boolean(activeRepo), el =>
-        el.child(v_flex().flex_1().min_h(0)
-          .child(v_flex().id("git-files").flex_none().max_h(this.diffFile ? 220 : 600).overflow_y_scrollbar().p(6).gap(2)
-            .when(files.length === 0, box => box.child(div().p(8).text_size(12).text_color(t.dim).child("Working tree clean.")))
-            .children(files.map(f =>
-              h_flex().id(`gf-${f.path}`).h(26).px(6).gap(6).items_center().rounded(3).cursor_pointer()
-                .when(this.diffFile?.path === f.path, el => el.bg(t.accent + "22"))
-                .hover(s => s.bg(t.foreground + "14"))
-                .on_click((_e, cx) => this.openDiff(f, cx))
-                .child(div().w(14).text_size(11).text_color(statusColor(f.status, t)).child(f.status || "M"))
-                .child(div().flex_1().min_w(0).truncate().text_color(statusColor(f.status, t)).child(f.path))
-                .child(actionBtn(`gs-${f.path}`, f.staged ? "−" : "+", t, cx => {
-                  const repo = this.selectedRepo, on = this.on;
-                  cx.spawn(async cx => {
-                    try {
-                      if (f.staged) await gitUnstage(repo, f.path, on);
-                      else await gitStage(repo, f.path, on);
-                      this.refreshGit(cx);
-                    } catch (e) { this.error = String(e); cx.notify(); }
-                  });
-                }))
-                .child(actionBtn(`gd-${f.path}`, "↺", t, cx => { this.confirmDiscard = f; cx.notify(); }, true))
-            )))
-          .when(Boolean(this.diffFile), box =>
-            box.child(v_flex().flex_1().min_h(0).border_t(1).border_color(t.border)
-              .child(h_flex().h(26).flex_none().px(8).items_center().justify_between().bg(t.chrome)
-                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(this.diffFile.path))
-                .child(div().id("diff-close").cursor_pointer().text_size(11).text_color(t.dim).on_click((_e, cx) => { this.diffFile = null; this.diffLines = []; cx.notify(); }).child("✕")))
-              .child(v_flex().id("git-diff-view").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-                .children(this.diffLines.map((line, idx) => {
-                  const color = line.startsWith("+") ? t.ansi2 : line.startsWith("-") ? t.ansi1 : line.startsWith("@@") ? t.ansi6 : t.foreground;
-                  return div().id(`dl-${idx}`).text_size(11).text_color(color).child(line || " ");
-                })))))));
+      .when(Boolean(activeRepo), el => el.child(renderScm(this, t)));
   }
 
   renderPopupMenu(t) {
@@ -1003,7 +1033,13 @@ export default class VscodeSidebar extends View {
   render(cx) {
     const t = theme();
     if (this.isPopup) return this.renderPopupMenu(t);
+    if (this.diff) return this.diff.render(cx);
     if (!checking()) {
+      if (gitRevision() !== this.gitRevision) {
+        this.gitRevision = gitRevision();
+        if (this.loading && this.tab === "git") this.refreshGit(cx);
+        else this.refresh(cx);
+      }
       if (contextKey() !== this.context) this.refresh(cx);
       const pending = shared("vscode-sidebar.menuAction");
       if (pending && pending.id !== this.lastMenuActionId) {

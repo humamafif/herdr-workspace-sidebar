@@ -1,4 +1,4 @@
-import { exec, readTextFile } from "herdr";
+import { exec } from "herdr";
 import { gitStatus } from "./appearance.js";
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
@@ -58,73 +58,75 @@ export async function discoverRepos(root, on) {
   return repos;
 }
 
+const MAX_FILES = 1000;
+
+/** The working tree as VS Code groups it: merge conflicts, staged changes, then everything else. */
 export async function loadRepoStatus(repoPath, on) {
   const [branchRes, statusRes] = await Promise.all([
     gitRead(["symbolic-ref", "--short", "-q", "HEAD"], repoPath, on).catch(() => null),
     gitRead(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], repoPath, on),
   ]);
+  if (statusRes.code !== 0) throw new Error(statusRes.stderr || "git status failed");
   let branch = branchRes?.code === 0 ? branchRes.stdout.trim() : "";
   if (!branch) {
     const headRes = await gitRead(["rev-parse", "--short", "HEAD"], repoPath, on).catch(() => null);
     branch = headRes?.code === 0 ? headRes.stdout.trim() : "HEAD";
   }
-  const files = [];
-  if (statusRes?.code === 0) {
-    for (const entry of statusRes.stdout.split("\0").filter(Boolean).slice(0, 1000)) {
-      const xy = entry.slice(0, 2);
-      const path = entry.slice(3);
-      if (!path) continue;
-      const x = xy[0], y = xy[1];
-      files.push({
-        path,
-        xy,
-        status: gitStatus(xy),
-        staged: x !== " " && x !== "?",
-        unstaged: y !== " " || xy === "??",
-      });
+  const groups = { merge: [], staged: [], changes: [] };
+  const entries = statusRes.stdout.split("\0").filter(Boolean);
+  for (const entry of entries.slice(0, MAX_FILES)) {
+    const xy = entry.slice(0, 2), path = entry.slice(3), [x, y] = xy;
+    if (!path) continue;
+    if (xy === "??") groups.changes.push({ path, section: "changes", letter: "U" });
+    else if (gitStatus(xy) === "U") groups.merge.push({ path, section: "merge", letter: "!" });
+    else {
+      // A partly staged file is listed in both groups, each with its own diff.
+      if (x !== " ") groups.staged.push({ path, section: "staged", letter: x });
+      if (y !== " ") groups.changes.push({ path, section: "changes", letter: y });
     }
   }
-  return { branch, files };
+  return { branch, groups, limited: entries.length > MAX_FILES };
 }
 
-export async function loadFileDiff(repoPath, filePath, xy, on) {
-  if (xy === "??") {
-    const text = await readTextFile(`${repoPath}/${filePath}`, { on }).catch(() => null);
-    if (text === null) return ["(Cannot read untracked file)"];
-    if (text.includes("\0")) return ["Binary untracked file"];
-    return text.split("\n").slice(0, 800).map(line => `+${line}`);
-  }
+/** Raw diff with the whole file as context, so the view can fold and unfold unchanged lines. */
+export async function loadDiff(repoPath, file, on) {
+  const flags = ["--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=1000000"];
+  const untracked = file.section === "changes" && file.letter === "U";
+  const range = file.section === "staged" ? ["--cached"] : file.section === "merge" ? ["HEAD"] : [];
+  const args = untracked
+    ? ["diff", "--no-index", ...flags, "--", "/dev/null", file.path]
+    : ["--literal-pathspecs", "diff", ...range, ...flags, "--", file.path];
+  const r = await gitRead(args, repoPath, on);
+  // --no-index exits 1 when the files differ.
+  if (r.code !== 0 && !(untracked && r.code === 1 && r.stdout)) throw new Error(r.stderr || "git diff failed");
+  return r.stdout;
+}
+
+// Paths come from git status: a name like "[id].tsx" must not act as a pattern.
+async function gitWrite(args, repoPath, on, timeout) {
+  const r = await exec("git", ["--literal-pathspecs", ...args], { cwd: repoPath, on, ...(timeout ? { timeout } : {}) });
+  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} failed`);
+}
+
+export async function gitStage(repoPath, paths, on) {
+  await gitWrite(["add", "-A", "--", ...paths], repoPath, on);
+}
+
+export async function gitUnstage(repoPath, paths, on) {
   const head = await gitRead(["rev-parse", "--verify", "HEAD"], repoPath, on).catch(() => null);
-  const hasHead = head?.code === 0;
-  const args = hasHead
-    ? ["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--no-color", "--", filePath]
-    : ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--", filePath];
-  const r = await gitRead(args, repoPath, on).catch(() => null);
-  if (!r || r.code !== 0) return ["(No diff available)"];
-  const lines = r.stdout.split("\n");
-  const start = lines.findIndex(l => l.startsWith("@@"));
-  const body = start >= 0 ? lines.slice(start) : lines;
-  return body.slice(0, 1000).map(l => (l.length > 2000 ? l.slice(0, 2000) + "…" : l));
+  await gitWrite(head?.code === 0 ? ["reset", "-q", "HEAD", "--", ...paths] : ["rm", "-r", "-q", "--cached", "--", ...paths], repoPath, on);
 }
 
-export async function gitStage(repoPath, filePath, on) {
-  const r = await exec("git", ["add", "--", filePath], { cwd: repoPath, on });
-  if (r.code !== 0) throw new Error(r.stderr || "git add failed");
+/** Drops unstaged changes only: tracked files go back to the index, untracked files are deleted. */
+export async function gitDiscard(repoPath, files, on) {
+  const fresh = files.filter(f => f.letter === "U").map(f => f.path);
+  const tracked = files.filter(f => f.letter !== "U").map(f => f.path);
+  if (tracked.length) await gitWrite(["checkout", "-q", "--", ...tracked], repoPath, on);
+  if (fresh.length) await gitWrite(["clean", "-f", "-q", "--", ...fresh], repoPath, on);
 }
 
-export async function gitUnstage(repoPath, filePath, on) {
-  const head = await gitRead(["rev-parse", "--verify", "HEAD"], repoPath, on).catch(() => null);
-  const args = head?.code === 0 ? ["reset", "HEAD", "--", filePath] : ["rm", "--cached", "--", filePath];
-  const r = await exec("git", args, { cwd: repoPath, on });
-  if (r.code !== 0) throw new Error(r.stderr || "git unstage failed");
-}
-
-export async function gitDiscard(repoPath, filePath, xy, on) {
-  if (xy === "??") {
-    const r = await exec("sh", ["-c", 'rm -rf -- "$1"', "rm", `${repoPath}/${filePath}`], { on });
-    if (r.code !== 0) throw new Error(r.stderr || "Failed to remove untracked file");
-    return;
-  }
-  const r = await exec("git", ["checkout", "HEAD", "--", filePath], { cwd: repoPath, on });
-  if (r.code !== 0) throw new Error(r.stderr || "git checkout failed");
+export async function gitCommit(repoPath, message, all, on) {
+  if (all) await gitWrite(["add", "-A"], repoPath, on);
+  // Hooks and signing can take a while.
+  await gitWrite(["commit", "-q", "-m", message], repoPath, on, 600000);
 }
