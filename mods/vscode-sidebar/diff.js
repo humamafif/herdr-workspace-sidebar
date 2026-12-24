@@ -276,3 +276,26 @@ export function layoutRows(blocks, { split, fold, expanded }) {
   });
   return { rows, changes };
 }
+
+/**
+ * The whole file as it is now, without the removed lines (a deleted file shows what it held).
+ * Rows are {kind: "full", line, mark, cut}: mark is "add" or "edit", cut means lines were removed just above.
+ */
+export function layoutFile(blocks) {
+  const rows = [], changes = [];
+  const gone = blocks.every(block => block.kind === "change" && !block.add.length);
+  let cut = false;
+  const put = (line, mark) => { rows.push({ kind: "full", line, mark, cut }); cut = false; };
+  for (const block of blocks) {
+    if (block.kind === "gap") { rows.push({ kind: "gap" }); continue; }
+    if (block.kind === "same") { block.lines.forEach(line => put(line, null)); continue; }
+    const first = rows.length, { del, add } = block;
+    if (gone) del.forEach(line => put(line, null));
+    else if (add.length) add.forEach(line => put(line, del.length ? "edit" : "add"));
+    else cut = true;
+    changes.push({ first, end: rows.length, del: del.length > 0, add: add.length > 0 });
+  }
+  // Lines removed from the very end have no row below them to point at.
+  for (const change of changes) change.first = Math.max(0, Math.min(change.first, rows.length - 1));
+  return { rows, changes };
+}

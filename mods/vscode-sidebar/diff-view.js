@@ -4,7 +4,7 @@ import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } fr
 import { checking, nextCommand, panes, run, settings, shared, setShared, spaces, theme, watchFolder, window } from "herdr";
 import { fileAppearance } from "./appearance.js";
 import { loadDiff, loadRepoStatus, gitStage, gitUnstage } from "./git.js";
-import { decorate, layoutRows, parseDiff, pieces } from "./diff.js";
+import { decorate, layoutFile, layoutRows, parseDiff, pieces } from "./diff.js";
 
 const TARGETS = "vscode-sidebar.diff";
 const REVISION = "vscode-sidebar.gitRevision";
@@ -54,6 +54,7 @@ export class DiffView {
     this.scroll = VirtualListScrollHandle.new();
     this.split = localStorage.getItem("diff.split") !== "false";
     this.fold = localStorage.getItem("diff.fold") !== "false";
+    this.full = false; // the whole file instead of the diff
     this.width = 0;
     this.reset(null);
     if (checking()) return;
@@ -150,11 +151,13 @@ export class DiffView {
     });
   }
 
-  get sideBySide() { return this.split && this.width >= SPLIT_MIN_WIDTH; }
+  get sideBySide() { return !this.full && this.split && this.width >= SPLIT_MIN_WIDTH; }
 
   layout() {
     if (!this.diff) return;
-    const { rows, changes } = layoutRows(this.diff.blocks, { split: this.sideBySide, fold: this.fold, expanded: this.expanded });
+    const { rows, changes } = this.full
+      ? layoutFile(this.diff.blocks)
+      : layoutRows(this.diff.blocks, { split: this.sideBySide, fold: this.fold, expanded: this.expanded });
     this.rows = rows;
     this.changes = changes;
     this.current = Math.min(this.current, changes.length - 1);
@@ -177,6 +180,13 @@ export class DiffView {
 
   step(by, cx) {
     this.goTo(this.current + by);
+    cx.notify();
+  }
+
+  toggleFull(cx) {
+    this.full = !this.full;
+    this.layout();
+    this.goTo(Math.max(0, this.current));
     cx.notify();
   }
 
@@ -204,7 +214,7 @@ export class DiffView {
 
   pan(by, cx) {
     const size = settings().font_size * 0.62;
-    const view = (this.sideBySide ? this.width / 2 : this.width) - this.gutter() * (this.sideBySide ? 1 : 2) - RULER;
+    const view = (this.sideBySide ? this.width / 2 : this.width) - this.gutter() * (this.sideBySide || this.full ? 1 : 2) - RULER;
     const next = Math.max(0, Math.min(this.offsetX + by, Math.max(0, (this.longest ?? 0) * size + 60 - view)));
     if (next !== this.offsetX) { this.offsetX = next; cx.notify(); }
   }
@@ -241,7 +251,7 @@ export class DiffView {
       .child(div().flex_1().min_w(0).h_full().overflow_hidden()
         .child(h_flex().h_full().flex_none().ml(-this.offsetX).whitespace_nowrap()
           .children(pieces(line).map(([text, color, changed]) =>
-            div().flex_none().text_color(t[SYNTAX[color]] ?? t.foreground).when(changed, el => el.bg(mark).rounded(2)).child(text)))
+            div().flex_none().text_color(t[SYNTAX[color]] ?? t.foreground).when(changed && sign !== " ", el => el.bg(mark).rounded(2)).child(text)))
           .when(Boolean(line.noEol) && sign !== " ", el => el.child(div().flex_none().pl(8).text_color(t.dim).child("no newline at end of file")))));
   }
 
@@ -257,6 +267,12 @@ export class DiffView {
       return h_flex().w_full().h(height).px(12).gap(8).items_center().bg(t.accent + "12").text_color(t.muted)
         .when(row.kind === "fold", el => el.cursor_pointer().child(svg("mods/vscode-sidebar/icons/ui-fold.svg").size(12)))
         .child(row.kind === "fold" ? `${row.count} unchanged lines` : "⋯");
+    }
+    if (row.kind === "full") {
+      return h_flex().w_full().h(height).relative()
+        .child(this.number(row.line.new ?? row.line.old, t)).child(this.code(row.line, " ", t))
+        .when(Boolean(row.mark), el => el.child(div().absolute().left(0).top(0).w(3).h(height).bg(row.mark === "add" ? t.ansi2 : t.ansi3)))
+        .when(row.cut, el => el.child(div().absolute().left(0).top(0).w(10).h(3).bg(t.ansi1)));
     }
     if (row.kind === "pair") {
       return h_flex().w_full().h(height)
@@ -350,21 +366,28 @@ export class DiffView {
           .child(div().flex_none().pl(6).text_size(11).text_color(t.muted).child(`${this.current + 1}/${this.changes.length}`))
           .child(this.button("diff-prev", "arrow-up", "Previous change (Shift+F7)", t, cx => this.step(-1, cx)))
           .child(this.button("diff-next", "arrow-down", "Next change (F7)", t, cx => this.step(1, cx))))
-        .child(this.button("diff-fold", "fold", this.fold ? "Show all lines" : "Fold unchanged lines", t, cx => {
-          this.fold = !this.fold;
-          this.expanded = new Set();
-          localStorage.setItem("diff.fold", String(this.fold));
-          this.layout();
-          this.goTo(Math.max(0, this.current));
-          cx.notify();
-        }, this.fold))
-        .child(this.button("diff-split", this.split ? "split" : "inline", this.split ? "Switch to inline view" : "Switch to side-by-side view", t, cx => {
-          this.split = !this.split;
-          localStorage.setItem("diff.split", String(this.split));
-          this.layout();
-          this.goTo(Math.max(0, this.current));
-          cx.notify();
-        }))
+        .when(this.rows.length > 0, el => el.child(div().id("diff-full").flex_none().h(24).px(8).flex().items_center().rounded(4).cursor_pointer().text_size(11)
+          .bg(this.full ? t.accent + "28" : t.foreground + "12").text_color(this.full ? t.accent : t.foreground)
+          .hover(s => s.bg(this.full ? t.accent + "38" : t.foreground + "22"))
+          .tooltip(this.full ? "Back to the changes" : "Show the whole file")
+          .on_click((_e, cx) => this.toggleFull(cx))
+          .child(this.full ? "Show diff" : "Full file")))
+        .when(!this.full, el => el
+          .child(this.button("diff-fold", "fold", this.fold ? "Show all lines" : "Fold unchanged lines", t, cx => {
+            this.fold = !this.fold;
+            this.expanded = new Set();
+            localStorage.setItem("diff.fold", String(this.fold));
+            this.layout();
+            this.goTo(Math.max(0, this.current));
+            cx.notify();
+          }, this.fold))
+          .child(this.button("diff-split", this.split ? "split" : "inline", this.split ? "Switch to inline view" : "Switch to side-by-side view", t, cx => {
+            this.split = !this.split;
+            localStorage.setItem("diff.split", String(this.split));
+            this.layout();
+            this.goTo(Math.max(0, this.current));
+            cx.notify();
+          })))
         .when(Boolean(file), el => el.child(this.button("diff-stage", staged ? "unstage" : "stage", staged ? "Unstage file" : "Stage file", t, cx => this.toggleStage(cx))))
         .when(this.files.length > 1, el => el
           .child(div().flex_none().pl(6).text_size(11).text_color(t.muted).child(at < 0 ? `${this.files.length} files` : `File ${at + 1}/${this.files.length}`))
