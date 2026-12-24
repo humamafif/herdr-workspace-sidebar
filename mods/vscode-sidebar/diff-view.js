@@ -1,15 +1,19 @@
 // The diff editor: a tab in the main area, like the one VS Code opens from Source Control.
 import { div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, TextView, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import { checking, nextCommand, panes, run, settings, shared, setShared, spaces, theme, watchFolder, window } from "herdr";
 import { fileAppearance } from "./appearance.js";
 import { loadDiff, loadRepoStatus, gitStage, gitUnstage } from "./git.js";
-import { decorate, layoutFile, layoutRows, parseDiff, pieces } from "./diff.js";
+import { decorate, layoutFile, layoutRows, pacer, parseDiff, pieces, sideText } from "./diff.js";
+import { isImage, isTextImage, loadImages } from "./images.js";
 
 const TARGETS = "vscode-sidebar.diff";
 const REVISION = "vscode-sidebar.gitRevision";
 const SPLIT_MIN_WIDTH = 900; // Below this VS Code falls back to inline too.
 const RULER = 12;
+const MARKDOWN = /\.(md|mdx|markdown|mdown|mkd)$/i;
+const MAX_MARKS = 400;
+const STUCK = 60000; // A load Herdr had to stop never reports back.
 const SYNTAX = { keyword: "ansi5", string: "ansi2", comment: "dim", function: "ansi4", type: "ansi3", number: "ansi1", property: "ansi6" };
 
 /** What the diff tab of a space shows: {repo, on, path, section, letter}. */
@@ -54,6 +58,7 @@ export class DiffView {
     this.scroll = VirtualListScrollHandle.new();
     this.split = localStorage.getItem("diff.split") !== "false";
     this.fold = localStorage.getItem("diff.fold") !== "false";
+    this.preview = false; // Markdown as it reads, instead of the diff
     this.full = false; // the whole file instead of the diff
     this.width = 0;
     this.reset(null);
@@ -87,6 +92,30 @@ export class DiffView {
     this.error = null;
     this.loaded = false;
     this.files = [];
+    this.picture = Boolean(target) && isImage(target.path) && !isTextImage(target.path); // show the image, not its diff
+    this.images = null;
+    this.imagesFor = null;
+  }
+
+  get showsImage() { return Boolean(this.file) && isImage(this.file.path) && (this.picture || Boolean(this.diff?.binary)); }
+
+  get showsMarkdown() {
+    return this.preview && Boolean(this.file) && MARKDOWN.test(this.file.path) && Boolean(this.diff) && this.diff.blocks.length > 0;
+  }
+
+  /** Reads both versions once per diff: its header names the contents. */
+  loadPictures(cx) {
+    if (!this.showsImage) return;
+    const file = this.file, wanted = JSON.stringify([this.target.repo, this.target.on, file, this.raw]);
+    if (this.imagesFor === wanted) return;
+    this.imagesFor = wanted;
+    const { repo, on } = this.target;
+    cx.spawn(async cx => {
+      const images = await loadImages(repo, file, on);
+      if (this.closed || this.imagesFor !== wanted) return;
+      this.images = images;
+      cx.notify();
+    });
   }
 
   watch(cx) {
@@ -111,9 +140,10 @@ export class DiffView {
 
   load(cx) {
     if (!this.target) return;
-    if (this.loading) { this.again = true; return; }
+    if (this.loading && Date.now() - this.loadingAt < STUCK) { this.again = true; return; }
     const target = this.target, key = this.key;
     this.loading = true;
+    this.loadingAt = Date.now();
     cx.spawn(async cx => {
       try {
         const status = await loadRepoStatus(target.repo, target.on);
@@ -131,12 +161,18 @@ export class DiffView {
         }
         if (file) renameDiffTab(this.space, this.target);
         this.error = null;
+        const current = this.key;
         if (raw !== this.raw) {
+          const pace = pacer(() => cx.sleep(1));
+          const diff = await decorate(await parseDiff(raw, pace), target.path, pace);
+          if (this.closed || this.key !== current) return;
           this.raw = raw;
-          this.diff = decorate(parseDiff(raw), target.path);
+          this.diff = diff;
+          this.texts = null;
           this.expanded = new Set();
           this.layout();
         }
+        this.loadPictures(cx);
         if (!this.loaded) {
           this.loaded = true;
           this.goTo(0);
@@ -240,6 +276,13 @@ export class DiffView {
       .child(svg(`mods/vscode-sidebar/icons/ui-${icon}.svg`).size(14));
   }
 
+  textButton(id, label, tip, active, t, onClick) {
+    return div().id(id).flex_none().h(24).px(8).flex().items_center().rounded(4).cursor_pointer().text_size(11)
+      .bg(active ? t.accent + "28" : t.foreground + "12").text_color(active ? t.accent : t.foreground)
+      .hover(s => s.bg(active ? t.accent + "38" : t.foreground + "22"))
+      .tooltip(tip).on_click((_e, cx) => onClick(cx)).child(label);
+  }
+
   number(value, t) {
     return div().w(this.gutter()).flex_none().pr(8).text_right().text_color(t.dim).child(value === undefined ? "" : String(value));
   }
@@ -307,10 +350,61 @@ export class DiffView {
     return div().flex_1().min_h(0).p(16).text_size(13).text_color(t.dim).child(text);
   }
 
+  imageSide(id, title, version, color, t) {
+    const box = this.imageBox ?? { width: 300, height: 300 };
+    const scale = version?.width ? Math.min(1, box.width / version.width, box.height / version.height) : 1;
+    const width = version?.width ? version.width * scale : box.width, height = version?.height ? version.height * scale : box.height;
+    const size = version?.bytes === undefined ? "" : version.bytes < 1024 ? `${version.bytes} B` : version.bytes < 1048576 ? `${(version.bytes / 1024).toFixed(1)} KB` : `${(version.bytes / 1048576).toFixed(1)} MB`;
+    const facts = [version?.width ? `${version.width} × ${version.height}` : "", size, scale < 1 ? `${Math.round(scale * 100)}%` : ""].filter(Boolean).join(" · ");
+    return v_flex().flex_1().min_w(0).h_full()
+      .child(h_flex().h(28).flex_none().px(12).gap(8).items_center().bg(color + "1c").text_size(11)
+        .child(div().flex_none().text_color(color).child(title))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(facts)))
+      .child(div().id(id).flex_1().min_h(0).w_full().overflow_hidden().flex().items_center().justify_center()
+        .on_size_change((s, cx) => {
+          const zoom = settings().zoom || 1;
+          this.imageBox = { width: Math.max(1, s.width / zoom - 32), height: Math.max(1, s.height / zoom - 32) };
+          cx.notify();
+        })
+        .child(version?.src
+          ? image(version.src).w(width).h(height).flex_none()
+          : div().p(16).text_size(12).text_color(t.dim).child(version?.error ?? "Loading image…")));
+  }
+
+  imageBody(t) {
+    const { before, after } = this.images ?? {}, { letter } = this.file;
+    const old = letter !== "U" && letter !== "A", now = letter !== "D";
+    return h_flex().flex_1().min_h(0).w_full().items_stretch()
+      .when(old, el => el.child(this.imageSide("image-before", now ? "Before" : "Deleted", before, t.ansi1, t)))
+      .when(old && now, el => el.child(div().w(1).h_full().flex_none().bg(t.border)))
+      .when(now, el => el.child(this.imageSide("image-after", old ? "After" : "Added", after, t.ansi2, t)));
+  }
+
+  markdownSide(id, title, side, marked, color, t) {
+    const { text, ranges } = side;
+    const view = TextView.markdown(`${id}-${this.key}`, text).selectable(true);
+    if (marked) for (const [from, to] of ranges.slice(0, MAX_MARKS)) view.highlight_range(from, to, color + "38");
+    return v_flex().flex_1().min_w(0).h_full()
+      .child(h_flex().h(28).flex_none().px(16).items_center().bg(color + "1c").text_size(11).text_color(color).child(title))
+      .child(v_flex().id(id).flex_1().min_h(0).overflow_y_scrollbar().px(20).py(14).text_size(14).child(view));
+  }
+
+  markdownBody(t) {
+    const { letter } = this.file, old = letter !== "U" && letter !== "A", now = letter !== "D";
+    this.texts ??= { before: sideText(this.raw, "-"), after: sideText(this.raw, "+") };
+    const both = old && now && this.split && this.width >= SPLIT_MIN_WIDTH;
+    return h_flex().flex_1().min_h(0).w_full().items_stretch()
+      .when(both || !now, el => el.child(this.markdownSide("md-before", now ? "Before" : "Deleted", this.texts.before, now, t.ansi1, t)))
+      .when(both, el => el.child(div().w(1).h_full().flex_none().bg(t.border)))
+      .when(now, el => el.child(this.markdownSide("md-after", old ? "After" : "Added", this.texts.after, old, t.ansi2, t)));
+  }
+
   body(t) {
     if (this.error && !this.diff) return this.message(this.error, t);
     if (!this.diff) return this.message("Loading diff…", t);
     if (!this.file) return this.message("No changes left in this file.", t);
+    if (this.showsImage) return this.imageBody(t);
+    if (this.showsMarkdown) return this.markdownBody(t);
     if (this.diff.binary) return this.message("Binary file · no text diff", t);
     if (!this.rows.length) return this.message(this.file.letter === "U" || this.file.letter === "A" ? "Empty file" : "No text changes (mode or metadata only).", t);
     const size = settings().font_size, height = Math.ceil(size * 1.6);
@@ -362,17 +456,21 @@ export class DiffView {
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(parts.join("/")))
         .when(Boolean(this.diff?.add), el => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${this.diff.add}`)))
         .when(Boolean(this.diff?.del), el => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${this.diff.del}`)))
-        .when(this.changes.length > 0, el => el
+        .when(isImage(target.path) && this.rows.length > 0, el => el.child(this.textButton("diff-image", this.picture ? "Show diff" : "Show image",
+          this.picture ? "Show the text changes" : "Show the picture before and after", this.picture, t, cx => {
+            this.picture = !this.picture;
+            this.loadPictures(cx);
+            cx.notify();
+          })))
+        .when(MARKDOWN.test(target.path) && this.rows.length > 0, el => el.child(this.textButton("diff-preview", this.preview ? "Show diff" : "Preview",
+          this.preview ? "Show the text changes" : "Show the rendered Markdown", this.preview, t, cx => { this.preview = !this.preview; cx.notify(); })))
+        .when(this.changes.length > 0 && !this.showsImage && !this.showsMarkdown, el => el
           .child(div().flex_none().pl(6).text_size(11).text_color(t.muted).child(`${this.current + 1}/${this.changes.length}`))
           .child(this.button("diff-prev", "arrow-up", "Previous change (Shift+F7)", t, cx => this.step(-1, cx)))
           .child(this.button("diff-next", "arrow-down", "Next change (F7)", t, cx => this.step(1, cx))))
-        .when(this.rows.length > 0, el => el.child(div().id("diff-full").flex_none().h(24).px(8).flex().items_center().rounded(4).cursor_pointer().text_size(11)
-          .bg(this.full ? t.accent + "28" : t.foreground + "12").text_color(this.full ? t.accent : t.foreground)
-          .hover(s => s.bg(this.full ? t.accent + "38" : t.foreground + "22"))
-          .tooltip(this.full ? "Back to the changes" : "Show the whole file")
-          .on_click((_e, cx) => this.toggleFull(cx))
-          .child(this.full ? "Show diff" : "Full file")))
-        .when(!this.full, el => el
+        .when(this.rows.length > 0 && !this.showsImage && !this.showsMarkdown, el => el.child(this.textButton("diff-full", this.full ? "Show diff" : "Full file",
+          this.full ? "Back to the changes" : "Show the whole file", this.full, t, cx => this.toggleFull(cx))))
+        .when(!this.full && !this.showsImage && !this.showsMarkdown, el => el
           .child(this.button("diff-fold", "fold", this.fold ? "Show all lines" : "Fold unchanged lines", t, cx => {
             this.fold = !this.fold;
             this.expanded = new Set();
@@ -380,8 +478,9 @@ export class DiffView {
             this.layout();
             this.goTo(Math.max(0, this.current));
             cx.notify();
-          }, this.fold))
-          .child(this.button("diff-split", this.split ? "split" : "inline", this.split ? "Switch to inline view" : "Switch to side-by-side view", t, cx => {
+          }, this.fold)))
+        .when(this.showsMarkdown || (!this.full && !this.showsImage), el => el
+          .child(this.button("diff-split", this.split ? "split" : "inline", this.split ? (this.showsMarkdown ? "Show the new version only" : "Switch to inline view") : "Switch to side-by-side view", t, cx => {
             this.split = !this.split;
             localStorage.setItem("diff.split", String(this.split));
             this.layout();
